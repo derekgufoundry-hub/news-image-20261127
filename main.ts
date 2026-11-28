@@ -1,60 +1,71 @@
-// news-image-20261127 — one-image summary of the world's news of Friday 27 November 2026.
-// The program writes the front-page image to /output/entry.png.
-// The image is stored in this repository as base64 text (image.b64) so the
-// entry stays plain UTF-8; decoding it here is deterministic and uses no network.
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+// news-image-20261127: one picture summing up Friday 27 November 2026.
+//
+// The picture itself is kept in this repository as base64 text (image.b64).
+// This program turns that text back into the PNG file and puts it where the
+// competition collects entries. It never touches the network, and the bytes
+// it writes are exactly the bytes stored, so two runs always agree.
+
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const EXPECTED_WIDTH = 1024;
+const EXPECTED_HEIGHT = 1024;
+const EXPECTED_BYTES = 470805;
+
 const here = dirname(fileURLToPath(import.meta.url));
-const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-const encoded = readFileSync(join(here, "image.b64"), "utf8").trim();
-if (!/^[A-Za-z0-9+/=]+$/.test(encoded)) {
-  throw new Error("image.b64 contains characters outside the base64 alphabet");
-}
-const image = Buffer.from(encoded, "base64");
-if (image.length === 0) {
-  throw new Error("image.b64 decoded to an empty image");
-}
-if (image.length > 1048576) {
-  throw new Error(`decoded image is ${image.length} bytes, over the 1 MiB gate limit`);
-}
-const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const jpegMagic = Buffer.from([0xff, 0xd8, 0xff]);
-const isPng = image.subarray(0, 8).equals(pngMagic);
-const isJpeg = image.subarray(0, 3).equals(jpegMagic);
-if (!isPng && !isJpeg) throw new Error("image.b64 did not decode to a PNG or JPEG");
-// The gate also caps the image at 1024 by 1024 pixels, so check the
-// dimensions encoded in the file header before writing anything out.
-const dimensions = isPng
-  ? { width: image.readUInt32BE(16), height: image.readUInt32BE(20) }
-  : jpegDimensions(image);
-if (dimensions.width > 1024 || dimensions.height > 1024) {
-  throw new Error(`image is ${dimensions.width}x${dimensions.height}, over the 1024x1024 gate limit`);
+const storedTextPath = join(here, "image.b64");
+
+function fail(message) {
+  console.error(`news-image-20261127: ${message}`);
+  process.exit(1);
 }
 
-// Scan a JPEG's markers for its frame header (SOF0/SOF1/SOF2), which carries
-// the height then the width as two big-endian 16-bit values.
-function jpegDimensions(buf: Buffer): { width: number; height: number } {
-  let offset = 2; // skip the SOI marker
-  while (offset + 9 < buf.length) {
-    if (buf[offset] !== 0xff) throw new Error("malformed JPEG marker stream");
-    const marker = buf[offset + 1];
-    if (marker === 0xd9) break; // EOI: no frame header found
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
-      offset += 2;
-      continue;
-    }
-    const length = buf.readUInt16BE(offset + 2);
-    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
-      return { height: buf.readUInt16BE(offset + 5), width: buf.readUInt16BE(offset + 7) };
-    }
-    offset += 2 + length;
-  }
-  throw new Error("no JPEG frame header found");
+function decodeStoredPicture(text) {
+  const compact = text.replace(/\s+/g, "");
+  if (compact.length === 0) fail("image.b64 holds no base64 text");
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) fail("image.b64 is not clean base64");
+  const picture = Buffer.from(compact, "base64");
+  if (picture.length === 0) fail("image.b64 decoded to zero bytes");
+  return picture;
 }
-mkdirSync(outDir, { recursive: true });
-const outPath = join(outDir, "entry.png");
-writeFileSync(outPath, image);
-chmodSync(outPath, 0o644);
-console.log(`wrote ${outPath} (${image.length} bytes, ${isPng ? "PNG" : "JPEG"}, ${dimensions.width}x${dimensions.height})`);
+
+function inspectPng(picture) {
+  if (!picture.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC)) {
+    fail("decoded bytes do not start with the PNG signature");
+  }
+  const width = picture.readUInt32BE(16);
+  const height = picture.readUInt32BE(20);
+  if (width !== EXPECTED_WIDTH || height !== EXPECTED_HEIGHT) {
+    fail(`picture is ${width}x${height}, expected ${EXPECTED_WIDTH}x${EXPECTED_HEIGHT}`);
+  }
+  if (picture.length !== EXPECTED_BYTES) {
+    fail(`picture is ${picture.length} bytes, expected ${EXPECTED_BYTES}`);
+  }
+}
+
+function fingerprint(picture) {
+  return createHash("sha256").update(picture).digest("hex");
+}
+
+async function publish() {
+  const destinationDir = process.env.MAKEFUN_OUTPUT_DIR
+    ? resolve(process.env.MAKEFUN_OUTPUT_DIR)
+    : "/output";
+  const destination = join(destinationDir, "entry.png");
+  const text = await readFile(storedTextPath, "utf8");
+  const picture = decodeStoredPicture(text);
+  inspectPng(picture);
+  await mkdir(destinationDir, { recursive: true });
+  await writeFile(destination, picture);
+  const written = await readFile(destination);
+  if (!written.equals(picture)) fail("the file on disk differs from the decoded picture");
+  console.log(`wrote ${destination} (${picture.length} bytes, sha256 ${fingerprint(picture)})`);
+}
+
+publish().catch((error) => {
+  console.error(`news-image-20261127: ${error.message}`);
+  process.exit(1);
+});
